@@ -1,0 +1,116 @@
+namespace views
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Cursor {
+    pub epoch: u64
+    pub version: u64
+}
+
+@derive(Eq)
+pub enum Body<K, V> {
+    Changes { set: Vec<(K, V)>, gone: Vec<K> }
+    Reset { rows: Vec<(K, V)> }
+}
+
+@derive(Eq)
+pub struct News<K, V> {
+    pub since: Option<Cursor>
+    pub upto: Cursor
+    pub body: Body<K, V>
+}
+
+pub struct Feed<K, V> {
+    priv table: Table<K, V>
+    priv now: Cursor
+    priv oldest: u64
+    priv keep: u64
+    priv marks: Vec<(u64, K)>
+}
+
+pub fn Feed.new<K, V>(epoch: u64, keep: u64) -> Feed<K, V> {
+    Feed { table: Table.new(), now: Cursor { epoch, version: 0 }, oldest: 0, keep, marks: [] }
+}
+
+pub fn Feed.absorb<K: Eq + Hash + Clone, V: Eq + Clone>(mut f: Feed<K, V>, delta: Delta<K, V>) fails { Drift } {
+    f.table.absorb(delta)?
+    if delta.is_empty() { return }
+    f.now.version += 1
+    for c in delta.changes { f.marks.push((f.now.version, c.key.clone())) }
+    if f.marks.len() > f.keep * 2 { trim(mut f) }
+}
+
+pub fn Feed.cursor<K, V>(f: Feed<K, V>) -> Cursor { f.now }
+
+pub fn Feed.table<K, V>(f: Feed<K, V>) -> view Table<K, V> { f.table }
+
+pub fn Feed.since<K: Eq + Hash + Clone, V: Clone>(f: Feed<K, V>, cursor: Option<Cursor>) -> Option<News<K, V>> {
+    let .Some(from_here) = cursor else { return .Some(reset(f, cursor)) }
+    if from_here == f.now { return .None }
+    if from_here.epoch != f.now.epoch || from_here.version < f.oldest || from_here.version > f.now.version {
+        return .Some(reset(f, cursor))
+    }
+    let touched: Set<K> = Set.new()
+    let at = f.marks.len()
+    while at > 0 && f.marks[at - 1].0 > from_here.version {
+        at -= 1
+        let _ = touched.insert(f.marks[at].1.clone())
+    }
+    let set: Vec<(K, V)> = []
+    let gone: Vec<K> = []
+    for key in move touched.items() {
+        if f.table.rows.get_cloned(key) is .Some(value) { set.push((key, value)) } else { gone.push(move key) }
+    }
+    .Some(News { since: cursor, upto: f.now, body: .Changes { set, gone } })
+}
+
+priv fn reset<K: Clone, V: Clone>(f: Feed<K, V>, since: Option<Cursor>) -> News<K, V> {
+    News { since, upto: f.now, body: .Reset { rows: f.table.rows() } }
+}
+
+priv fn trim<K: Clone, V>(mut f: Feed<K, V>) {
+    let drop = f.marks.len() - f.keep
+    f.oldest = f.marks[drop - 1].0
+    let kept: Vec<(u64, K)> = f.marks.slice(drop, f.marks.len())
+    f.marks = kept
+}
+
+pub struct Follower<K, V> {
+    priv rows: Map<K, V>
+    priv at: Option<Cursor>
+}
+
+@derive(Copy, Eq)
+pub struct Gap {
+    pub have: Option<Cursor>
+}
+
+pub fn Follower.new<K, V>() -> Follower<K, V> { Follower { rows: Map.new(), at: .None } }
+
+pub fn Follower.cursor<K, V>(f: Follower<K, V>) -> Option<Cursor> { f.at }
+
+pub fn Follower.rows<K: Clone, V: Clone>(f: Follower<K, V>) -> Vec<(K, V)> { f.rows.entries() }
+
+pub fn Follower.get_view<K: Eq + Hash, V>(f: Follower<K, V>, key: K) -> Option<view V> { f.rows.get_view(key) }
+
+pub fn Follower.take<K: Eq + Hash, V>(mut f: Follower<K, V>, move news: News<K, V>) fails { Gap } {
+    let since = news.since
+    let upto = news.upto
+    if since != f.at { fail Gap { have: f.at } }
+    match move news.body {
+        .Reset { rows } => {
+            f.rows.clear()
+            for row in move rows {
+                let (key, value) = row
+                f.rows.insert(move key, move value)
+            }
+        },
+        .Changes { set, gone } => {
+            for row in move set {
+                let (key, value) = row
+                f.rows.insert(move key, move value)
+            }
+            for key in gone { let _ = f.rows.remove(key) }
+        },
+    }
+    f.at = .Some(upto)
+}

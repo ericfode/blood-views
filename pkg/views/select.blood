@@ -1,0 +1,23 @@
+namespace views
+
+pub trait Selecting<K, V, W> {
+    fn row(r: Self, key: K, value: V) -> Option<W> from {}
+}
+
+pub struct Select<R> {
+    priv rule: R
+}
+
+pub fn Select.new<R>(move rule: R) -> Select<R> { Select { rule } }
+
+pub fn Select.apply<K: Clone, V, W: Eq, R: Selecting<K, V, W>>(s: Select<R>, delta: Delta<K, V>) -> Delta<K, W> {
+    let out: Delta<K, W> = Delta.none()
+    for c in delta.changes {
+        note(mut out, c.key.clone(), selected<K, V, W, R>(s.rule, c.key, c.before), selected<K, V, W, R>(s.rule, c.key, c.after))
+    }
+    out
+}
+
+priv fn selected<K, V, W, R: Selecting<K, V, W>>(rule: R, key: K, value: Option<V>) -> Option<W> from {} {
+    if value is .Some(v) { Selecting.row(rule, key, v) } else { .None }
+}

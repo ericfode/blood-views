@@ -1,0 +1,156 @@
+namespace views.views_tests
+
+@derive(Copy)
+priv struct Double {}
+
+impl views.Selecting<str, u64, u64> for Double {
+    fn row(r: Double, key: str, value: u64) -> Option<u64> { if value > 100 { .None } else { .Some(value * 2) } }
+}
+
+@derive(Copy)
+priv struct Balance {}
+
+impl views.Sharing<u64, (str, i64), str, i64> for Balance {
+    fn share(r: Balance, key: u64, value: (str, i64)) -> Option<(str, i64)> { .Some((value.0.clone(), value.1)) }
+}
+
+@derive(Copy)
+priv struct Bucket {}
+
+impl views.Sharing<u64, u64, u64, u64> for Bucket {
+    fn share(r: Bucket, key: u64, value: u64) -> Option<(u64, u64)> { .Some((key % 1000, value)) }
+}
+
+@derive(Copy)
+priv struct Owner {}
+
+impl views.Looking<u64, u64, u64, u64, u64> for Owner {
+    fn key(r: Owner, key: u64, value: u64) -> Option<u64> { .Some(key % 1000) }
+    fn found(r: Owner, key: u64, value: u64, other: u64) -> Option<u64> { .Some(value + other) }
+}
+
+test "a table reports the net change once" {
+    let table: views.Table<str, u64> = views.Table.new()
+    table.set("a", 1)
+    table.set("a", 2)
+    table.set("b", 1)
+    table.remove("b")
+    let first = table.commit()
+    assert first.len() == 1 && first.changes()[0] == views.Change { key: "a", before: .None, after: .Some(2) }
+    table.set("a", 5)
+    table.set("a", 2)
+    assert table.commit().is_empty()
+}
+
+test "a full read becomes only what differs" {
+    let table: views.Table<str, u64> = views.Table.new()
+    table.replace_all([("a", 1), ("b", 2), ("c", 3)])?
+    assert table.commit().len() == 3
+    table.replace_all([("c", 3), ("b", 7)])?
+    let delta = table.commit()
+    assert delta.len() == 2 && table.len() == 2
+    assert table.get_view("a") is .None
+}
+
+test "a full read with a repeated key is refused and changes nothing" {
+    let table: views.Table<str, u64> = views.Table.new()
+    table.set("a", 1)
+    let refused = try table.replace_all([("b", 1), ("b", 2)])
+    assert refused is .Err(e) && e.at == 1
+    assert table.len() == 1
+}
+
+test "a filter turns a change into an arrival or a departure" {
+    let doubled = views.Select.new(Double {})
+    let table: views.Table<str, u64> = views.Table.new()
+    table.set("a", 500)
+    assert doubled.apply(table.commit()).is_empty()
+    table.set("a", 4)
+    let arrived: views.Delta<str, u64> = doubled.apply(table.commit())
+    assert arrived.changes()[0] == views.Change { key: "a", before: .None, after: .Some(8) }
+    table.set("a", 101)
+    let left: views.Delta<str, u64> = doubled.apply(table.commit())
+    assert left.changes()[0] == views.Change { key: "a", before: .Some(8), after: .None }
+}
+
+test "balances follow entries that only arrive" {
+    let balances: views.Totals<str, i64, Balance> = views.Totals.new(Balance {})
+    let first: views.Delta<u64, (str, i64)> = views.Delta.arrivals([(1, ("cash", -250)), (2, ("stock", 250))])?
+    let _ = balances.apply(first)?
+    let second: views.Delta<u64, (str, i64)> = views.Delta.arrivals([(3, ("cash", 400)), (4, ("sales", -400))])?
+    let moved = balances.apply(second)?
+    assert moved.len() == 2
+    assert moved.changes()[0].key == "cash"
+    assert moved.changes()[0].before == .Some(views.Total { count: 1, sum: -250 })
+    assert moved.changes()[0].after == .Some(views.Total { count: 2, sum: 150 })
+}
+
+test "the same batch twice is refused by a view that holds rows" {
+    let table: views.Table<u64, u64> = views.Table.new()
+    table.set(1, 10)
+    let delta = table.commit()
+    let copy: views.Table<u64, u64> = views.Table.new()
+    copy.absorb(delta)?
+    let again = try copy.absorb(delta)
+    assert again is .Err(e) && e.at == 0
+    assert copy.rows() == [(1, 10)]
+}
+
+@budget(max_heap_allocs: 200)
+priv fn touch_one(
+    mut table: views.Table<u64, u64>,
+    mut owned: views.Lookup<u64, u64, u64, u64, Owner>,
+    mut sums: views.Totals<u64, u64, Bucket>,
+    key: u64,
+) -> u64 {
+    table.set(key, 7)
+    let delta = table.commit()
+    let nothing: views.Delta<u64, u64> = views.Delta.none()
+    let looked: views.Delta<u64, u64> = owned.apply(delta, nothing) catch { views.Drift { .. } => views.Delta.none() }
+    let summed: views.Delta<u64, views.Total<u64>> = sums.apply(looked) catch { views.Drift { .. } => views.Delta.none() }
+    summed.len()
+}
+
+test "one change among twenty thousand rows does a small fixed amount of work" {
+    let table: views.Table<u64, u64> = views.Table.new()
+    let owners: views.Table<u64, u64> = views.Table.new()
+    for k in 0..20_000 { table.set(k, 1) }
+    for k in 0..1000 { owners.set(k, k) }
+    let owned: views.Lookup<u64, u64, u64, u64, Owner> = views.Lookup.new(Owner {})
+    let sums: views.Totals<u64, u64, Bucket> = views.Totals.new(Bucket {})
+    let looked = owned.apply(table.commit(), owners.commit())?
+    let _ = sums.apply(looked)?
+    let before = std.perf.heap_bytes()
+    assert touch_one(mut table, mut owned, mut sums, 12_345) == 1
+    assert std.perf.heap_bytes() - before < 20_000
+}
+
+test "a join refused for one side keeps both sides as they were" {
+    let lefts: views.Table<u64, u64> = views.Table.new()
+    let rights: views.Table<u64, u64> = views.Table.new()
+    let owned: views.Lookup<u64, u64, u64, u64, Owner> = views.Lookup.new(Owner {})
+    lefts.set(1, 10)
+    let left = lefts.commit()
+    rights.set(1, 5)
+    let skipped = rights.commit()
+    rights.set(1, 6)
+    let late = rights.commit()
+    assert (try owned.apply(left, late)) is .Err(_)
+    let out: views.Delta<u64, u64> = owned.apply(left, skipped)?
+    assert out.changes()[0].after == .Some(15)
+}
+
+test "a removal from a group that is not there is refused and leaves the totals" {
+    let table: views.Table<u64, u64> = views.Table.new()
+    let sums: views.Totals<u64, u64, Bucket> = views.Totals.new(Bucket {})
+    table.set(1, 10)
+    let missed = table.commit()
+    table.remove(1)
+    table.set(2, 20)
+    let late = table.commit()
+    assert (try sums.apply(late)) is .Err(_)
+    assert sums.get_view(2) is .None
+    let _ = sums.apply(missed)?
+    let _ = sums.apply(late)?
+    assert sums.get_view(1) is .None && sums.get_view(2) is .Some(t) && t.sum == 20
+}

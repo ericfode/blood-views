@@ -1,0 +1,42 @@
+namespace views.example_tests
+
+@derive(Eq)
+pub struct Order { pub customer: u64, pub cents: i64, pub open: bool }
+
+@derive(Eq)
+pub struct Line { pub customer: str, pub cents: i64 }
+
+pub struct OpenOrder {}
+
+impl views.Looking<u64, Order, u64, str, Line> for OpenOrder {
+    fn key(r: OpenOrder, id: u64, o: Order) -> Option<u64> { if o.open { .Some(o.customer) } else { .None } }
+    fn found(r: OpenOrder, id: u64, o: Order, name: str) -> Option<Line> { .Some(Line { customer: name.clone(), cents: o.cents }) }
+}
+
+pub struct OpenAmount {}
+
+impl views.Sharing<u64, Line, str, i64> for OpenAmount {
+    fn share(r: OpenAmount, id: u64, l: Line) -> Option<(str, i64)> { .Some((l.customer.clone(), l.cents)) }
+}
+
+test "the amount open for each customer" {
+    let orders: views.Table<u64, Order> = views.Table.new()
+    let customers: views.Table<u64, str> = views.Table.new()
+    let lines: views.Lookup<u64, Order, u64, str, OpenOrder> = views.Lookup.new(OpenOrder {})
+    let amounts: views.Totals<str, i64, OpenAmount> = views.Totals.new(OpenAmount {})
+    let page: views.Feed<str, views.Total<i64>> = views.Feed.new(1, 1_000)
+
+    customers.set(7, "Ada")
+    orders.set(1, Order { customer: 7, cents: 500, open: true })
+    orders.set(2, Order { customer: 7, cents: 250, open: true })
+    let open = lines.apply(orders.commit(), customers.commit())?
+    page.absorb(amounts.apply(open)?)?
+    let seen = page.cursor()
+
+    orders.set(1, Order { customer: 7, cents: 500, open: false })
+    let closed = lines.apply(orders.commit(), customers.commit())?
+    page.absorb(amounts.apply(closed)?)?
+
+    let .Some(news) = page.since(.Some(seen)) else { fail views.Drift { at: 0 } }
+    assert news.body == .Changes { set: [("Ada", views.Total { count: 1, sum: 250 })], gone: [] }
+}

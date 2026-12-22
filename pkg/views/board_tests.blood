@@ -1,0 +1,260 @@
+namespace views.board_tests
+
+priv const ABSENT: u64 = 0
+
+@derive(Copy)
+priv struct Kept {}
+
+impl views.Selecting<u64, u64, u64> for Kept {
+    fn row(r: Kept, key: u64, value: u64) -> Option<u64> { if value == ABSENT { .None } else { .Some(value) } }
+}
+
+priv fn link_of(value: u64) -> Option<u64> { if value % 4 == 3 { .None } else { .Some(value % 4) } }
+
+@derive(Copy)
+priv struct Joined {}
+
+impl views.Looking<u64, u64, u64, u64, u64> for Joined {
+    fn key(r: Joined, key: u64, value: u64) -> Option<u64> { link_of(value) }
+    fn found(r: Joined, key: u64, value: u64, other: u64) -> Option<u64> { looked_row(value, other) }
+    fn missing(r: Joined, key: u64, value: u64) -> Option<u64> { looked_row(value, 0) }
+}
+
+priv fn looked_row(value: u64, found: u64) -> Option<u64> { if found == 2 { .None } else { .Some(value * 100 + found) } }
+
+@derive(Copy)
+priv struct Matched {}
+
+impl views.Pairing<u64, u64, u64, u64, u64, u64> for Matched {
+    fn left_key(r: Matched, key: u64, value: u64) -> Option<u64> { link_of(value) }
+    fn right_key(r: Matched, key: u64, value: u64) -> Option<u64> { link_of(value) }
+    fn row(r: Matched, left_key: u64, left: u64, right_key: u64, right: u64) -> Option<u64> { paired_row(left, right) }
+}
+
+priv fn paired_row(left: u64, right: u64) -> Option<u64> { if left == 2 && right == 2 { .None } else { .Some(left * 100 + right) } }
+
+@derive(Copy)
+priv struct ByLink {}
+
+impl views.Sharing<u64, u64, u64, i64> for ByLink {
+    fn share(r: ByLink, key: u64, value: u64) -> Option<(u64, i64)> {
+        if value % 5 == 0 { .None } else { .Some((value % 2, value.to_i64() - 300)) }
+    }
+}
+
+@derive(Copy)
+priv struct Lowest {}
+
+impl views.Grouping<u64, u64, u64, (u64, u64)> for Lowest {
+    fn group(r: Lowest, key: u64, value: u64) -> Option<u64> { if value % 7 == 0 { .None } else { .Some(value % 3) } }
+    fn row(r: Lowest, group: u64, members: [(u64, u64)]) -> Option<(u64, u64)> { lowest(members) }
+}
+
+priv fn lowest(members: [(u64, u64)]) -> Option<(u64, u64)> {
+    let best = (members[0].1, members[0].0)
+    for m in members { if m.1 < best.0 { best = (m.1, m.0) } }
+    if members.len() == 3 { .None } else { .Some(best) }
+}
+
+@derive(Eq, Ord, Hash)
+priv struct Seen {
+    priv left: Vec<u64>
+    priv right: Vec<u64>
+    priv looked: Vec<(u64, u64)>
+    priv paired: Vec<((u64, u64), u64)>
+    priv totals: Vec<(u64, (u64, i64))>
+    priv lowest: Vec<(u64, (u64, u64))>
+}
+
+priv fn from_scratch(move left: Vec<u64>, move right: Vec<u64>) -> Seen {
+    let looked: Vec<(u64, u64)> = []
+    let paired: Vec<((u64, u64), u64)> = []
+    for k in 0..left.len() {
+        if left[k] == ABSENT { continue }
+        let found: u64 = 0
+        if link_of(left[k]) is .Some(j) { if j < right.len() { found = right[j] } }
+        if looked_row(left[k], found) is .Some(w) { looked.push((k, w)) }
+        for l in 0..right.len() {
+            if right[l] == ABSENT || link_of(left[k]) is .None || link_of(left[k]) != link_of(right[l]) { continue }
+            if paired_row(left[k], right[l]) is .Some(w) { paired.push(((k, l), w)) }
+        }
+    }
+    let totals: Vec<(u64, (u64, i64))> = []
+    for parity in 0..2 {
+        let count: u64 = 0
+        let sum: i64 = 0
+        for row in looked {
+            if row.1 % 5 != 0 && row.1 % 2 == parity {
+                count += 1
+                sum += row.1.to_i64() - 300
+            }
+        }
+        if count > 0 { totals.push((parity, (count, sum))) }
+    }
+    let low: Vec<(u64, (u64, u64))> = []
+    for third in 0..3 {
+        let members: Vec<(u64, u64)> = []
+        for row in looked { if row.1 % 7 != 0 && row.1 % 3 == third { members.push(row) } }
+        if members.len() > 0 && lowest(members) is .Some(best) { low.push((third, best)) }
+    }
+    Seen { left, right, looked, paired, totals, lowest: low }
+}
+
+@derive(Copy, Eq)
+priv enum Bug { None, OneSide, NoRemovals, LateRight }
+
+priv struct Board {
+    priv bug: Bug
+    priv raw_left: Vec<u64>
+    priv raw_right: Vec<u64>
+    priv left: views.Table<u64, u64>
+    priv right: views.Table<u64, u64>
+    priv kept: views.Select<Kept>
+    priv joined: views.Lookup<u64, u64, u64, u64, Joined>
+    priv matched: views.Pairs<u64, u64, u64, u64, u64, Matched>
+    priv by_link: views.Totals<u64, i64, ByLink>
+    priv lowest: views.Groups<u64, u64, u64, (u64, u64), Lowest>
+    priv looked_rows: views.Table<u64, u64>
+    priv paired_rows: views.Table<(u64, u64), u64>
+    priv total_rows: views.Table<u64, views.Total<i64>>
+    priv lowest_rows: views.Table<u64, (u64, u64)>
+}
+
+priv fn zeros(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(ABSENT) }
+    out
+}
+
+priv fn board(bug: Bug, left: u64, right: u64) -> Board {
+    Board {
+        bug, raw_left: zeros(left), raw_right: zeros(right),
+        left: views.Table.new(), right: views.Table.new(),
+        kept: views.Select.new(Kept {}), joined: views.Lookup.new(Joined {}), matched: views.Pairs.new(Matched {}),
+        by_link: views.Totals.new(ByLink {}), lowest: views.Groups.new(Lowest {}),
+        looked_rows: views.Table.new(), paired_rows: views.Table.new(), total_rows: views.Table.new(), lowest_rows: views.Table.new(),
+    }
+}
+
+priv fn write(mut raw: Vec<u64>, mut table: views.Table<u64, u64>, key: u64, value: u64) {
+    raw[key] = value
+    table.set(key, value)
+}
+
+priv fn settle(mut b: Board) fails { views.Drift } {
+    let left_raw = b.left.commit()
+    let right_raw = b.right.commit()
+    let left = b.kept.apply(left_raw)
+    let right = b.kept.apply(right_raw)
+    let nothing: views.Delta<u64, u64> = views.Delta.none()
+    if b.bug is .OneSide && !left.is_empty() { return advance(mut b, left, nothing)? }
+    if b.bug is .LateRight {
+        advance(mut b, left, nothing)?
+        if left.is_empty() { advance(mut b, nothing, right)? }
+        return
+    }
+    advance(mut b, left, right)?
+}
+
+priv fn advance(mut b: Board, left: views.Delta<u64, u64>, right: views.Delta<u64, u64>) fails { views.Drift } {
+    let looked = b.joined.apply(left, right)?
+    b.looked_rows.absorb(looked)?
+    let paired = b.matched.apply(left, right)?
+    b.paired_rows.absorb(paired)?
+    let onward = if b.bug is .NoRemovals { b.looked_rows.all() } else { move looked }
+    let totals = b.by_link.apply(onward)?
+    b.total_rows.absorb(totals)?
+    let low = b.lowest.apply(onward)?
+    b.lowest_rows.absorb(low)?
+}
+
+priv fn seen(b: Board) -> Seen {
+    let looked = b.looked_rows.rows()
+    looked.sort()
+    let paired = b.paired_rows.rows()
+    paired.sort()
+    let totals: Vec<(u64, (u64, i64))> = []
+    for row in b.total_rows.rows() { totals.push((row.0, (row.1.count, row.1.sum))) }
+    totals.sort()
+    let low = b.lowest_rows.rows()
+    low.sort()
+    Seen { left: b.raw_left.clone(), right: b.raw_right.clone(), looked, paired, totals, lowest: low }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Batch {
+    priv left: Option<(u64, u64)>
+    priv right: Option<(u64, u64)>
+}
+
+@derive(Copy)
+priv struct Rebuilt {}
+
+impl verify.Named<Batch> for Rebuilt {
+    fn action_name(m: Rebuilt, a: Batch) -> str { "batch" }
+}
+
+priv fn options(keys: u64, values: u64) -> Vec<Option<(u64, u64)>> {
+    let out: Vec<Option<(u64, u64)>> = [.None]
+    for k in 0..keys { for v in 0..values { out.push(.Some((k, v))) } }
+    out
+}
+
+impl verify.Model<Seen, Batch> for Rebuilt {
+    fn init(m: Rebuilt, mut out: Vec<Seen>) { out.push(from_scratch(zeros(2), zeros(2))) }
+
+    fn actions(m: Rebuilt, s: Seen, mut out: Vec<Batch>) {
+        for left in options(2, 4) { for right in options(2, 3) { out.push(Batch { left, right }) } }
+    }
+
+    fn step(m: Rebuilt, s: Seen, a: Batch) -> Option<Seen> {
+        let left = s.left.clone()
+        let right = s.right.clone()
+        if a.left is .Some(w) { left[w.0] = w.1 }
+        if a.right is .Some(w) { right[w.0] = w.1 }
+        .Some(from_scratch(move left, move right))
+    }
+}
+
+impl verify.Sut<Seen, Batch> for Board {
+    fn reset(mut sut: Board) { sut = board(sut.bug, 2, 2) }
+
+    fn apply(mut sut: Board, a: Batch) fails { verify.Refused } {
+        if a.left is .Some(w) { write(mut sut.raw_left, mut sut.left, w.0, w.1) }
+        if a.right is .Some(w) { write(mut sut.raw_right, mut sut.right, w.0, w.1) }
+        settle(mut sut) catch { views.Drift { .. } => fail verify.Refused {} }
+    }
+
+    fn observe(sut: Board) -> Seen { seen(sut) }
+}
+
+priv fn conformed(bug: Bug) -> verify.Proof<Batch> {
+    let spec = verify.spec<Rebuilt, Seen, Batch>(Rebuilt {})
+    let found = spec.try_explore(.{ name: "views" })
+    let sut = board(bug, 2, 2)
+    spec.try_conform(found.space, mut sut, .{ name: "views" })
+}
+
+test "every batch from every small state leaves the views as computed from the start" {
+    conformed(.None).assert_proved()
+}
+
+test "feeding a view wrongly is caught" {
+    for bug in [Bug.OneSide, Bug.NoRemovals, Bug.LateRight] { assert conformed(bug) is .Violated { .. } }
+}
+
+test "long random histories end where computing from the start does" (seed: u64, mut tape: std.Tape) {
+    let b = board(.None, 12, 7)
+    for _ in 0..60 {
+        for _ in 0..tape.pick(6) {
+            let key = tape.pick(12)
+            write(mut b.raw_left, mut b.left, key, tape.pick(9))
+        }
+        for _ in 0..tape.pick(4) {
+            let key = tape.pick(7)
+            write(mut b.raw_right, mut b.right, key, tape.pick(9))
+        }
+        settle(mut b)?
+        assert seen(b) == from_scratch(b.raw_left.clone(), b.raw_right.clone())
+    }
+}

@@ -1,0 +1,88 @@
+namespace views
+
+pub struct Table<K, V> {
+    priv rows: Map<K, V>
+    priv pending: Map<K, Option<V>>
+}
+
+pub fn Table.new<K, V>() -> Table<K, V> { Table { rows: Map.new(), pending: Map.new() } }
+
+pub fn Table.set<K: Eq + Hash + Clone, V: Clone>(mut t: Table<K, V>, move key: K, move value: V) {
+    remember(mut t, key)
+    t.rows.insert(move key, move value)
+}
+
+pub fn Table.remove<K: Eq + Hash + Clone, V: Clone>(mut t: Table<K, V>, key: K) {
+    remember(mut t, key)
+    let _ = t.rows.remove(key)
+}
+
+pub fn Table.replace_all<K: Eq + Hash + Clone, V: Clone>(mut t: Table<K, V>, move rows: Vec<(K, V)>) fails { Repeated } {
+    let keep: Set<K> = Set.new()
+    for i in 0..rows.len() {
+        if !keep.insert(rows[i].0.clone()) { fail Repeated { at: i } }
+    }
+    let stored = t.rows.keys()
+    for key in move stored {
+        if !keep.contains(key) { t.remove(key) }
+    }
+    for row in move rows {
+        let (key, value) = row
+        t.set(move key, move value)
+    }
+}
+
+pub fn Table.commit<K: Eq + Hash + Clone + Storable, V: Eq + Clone + Storable>(mut t: Table<K, V>) -> Delta<K, V> {
+    let pending = std.mem.replace(mut t.pending, Map.new())
+    let out: Delta<K, V> = Delta.none()
+    for entry in move pending.into_entries() {
+        let (key, before) = entry
+        let after = t.rows.get_cloned(key)
+        note(mut out, move key, move before, move after)
+    }
+    out
+}
+
+pub fn Table.absorb<K: Eq + Hash + Clone, V: Eq + Clone>(mut t: Table<K, V>, delta: Delta<K, V>) fails { Drift } {
+    fits(t.rows, delta)?
+    store(mut t.rows, delta)
+}
+
+pub fn Table.all<K: Clone, V: Clone>(t: Table<K, V>) -> Delta<K, V> {
+    let changes: Vec<Change<K, V>> = Vec.with_capacity(t.rows.len())
+    t.rows.for_each { k, v => changes.push(Change { key: k.clone(), before: .None, after: .Some(v.clone()) }) }
+    Delta { changes }
+}
+
+pub fn Table.rows<K: Clone, V: Clone>(t: Table<K, V>) -> Vec<(K, V)> { t.rows.entries() }
+
+pub fn Table.get_view<K: Eq + Hash, V>(t: Table<K, V>, key: K) -> Option<view V> { t.rows.get_view(key) }
+
+pub fn Table.for_each<K, V>(t: Table<K, V>, f: (K, V) -> () fails E) fails E { t.rows.for_each(f)? }
+
+pub fn Table.len<K, V>(t: Table<K, V>) -> u64 { t.rows.len() }
+
+pub fn Table.is_empty<K, V>(t: Table<K, V>) -> bool { t.rows.is_empty() }
+
+priv fn remember<K: Eq + Hash + Clone, V: Clone>(mut t: Table<K, V>, key: K) {
+    if !t.pending.contains(key) { t.pending.insert(key.clone(), t.rows.get_cloned(key)) }
+}
+
+priv fn fits<K: Eq + Hash, V: Eq>(rows: Map<K, V>, delta: Delta<K, V>) fails { Drift } {
+    for i in 0..delta.changes.len() {
+        if !holds(rows, delta.changes[i].key, delta.changes[i].before) { fail Drift { at: i } }
+    }
+}
+
+priv fn holds<K: Eq + Hash, V: Eq>(rows: Map<K, V>, key: K, expected: Option<V>) -> bool {
+    match rows.get_view(key) {
+        .Some(have) => expected is .Some(want) && have == want,
+        .None => expected is .None,
+    }
+}
+
+priv fn store<K: Eq + Hash + Clone, V: Clone>(mut rows: Map<K, V>, delta: Delta<K, V>) {
+    for c in delta.changes {
+        if c.after is .Some(v) { rows.insert(c.key.clone(), v.clone()) } else { let _ = rows.remove(c.key) }
+    }
+}
