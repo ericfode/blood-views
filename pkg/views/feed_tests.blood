@@ -1,0 +1,197 @@
+namespace views
+
+priv const LAST_VERSION: u64 = 3
+
+@derive(Copy, Eq)
+priv enum Slip { None, SameEpoch, SavedEarly, AnyReply, ForgotTrim, KeptGone }
+
+@derive(Copy, Eq)
+priv enum Act { Set { key: u64, value: u64 }, Drop { key: u64 }, Ask, First, Newest, Lose, Restart }
+
+priv struct Reply {
+    priv news: News<u64, u64>
+    priv truth: Vec<(u64, u64)>
+}
+
+priv struct World {
+    priv feed: Feed<u64, u64>
+    priv reader: Follower<u64, u64>
+    priv expected: Vec<(u64, u64)>
+    priv replies: Vec<Reply>
+}
+
+impl Eq for World {
+    fn eq(a: World, b: World) -> bool { print_of(a) == print_of(b) }
+}
+
+impl Hash for World {
+    fn hash(a: World) -> u64 { Hash.hash(print_of(a)) }
+}
+
+priv fn sorted(move rows: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    rows.sort()
+    rows
+}
+
+priv fn put_rows(mut out: Vec<u64>, rows: Vec<(u64, u64)>) {
+    out.push(rows.len())
+    for row in rows {
+        out.push(row.0)
+        out.push(row.1)
+    }
+}
+
+priv fn put_cursor(mut out: Vec<u64>, cursor: Option<Cursor>) {
+    if cursor is .Some(c) { out.push(c.epoch * 100 + c.version + 1) } else { out.push(0) }
+}
+
+priv fn print_of(w: World) -> Vec<u64> {
+    let out: Vec<u64> = [w.feed.oldest]
+    put_cursor(mut out, .Some(w.feed.now))
+    put_rows(mut out, sorted(w.feed.table.rows()))
+    put_rows(mut out, w.feed.marks)
+    put_cursor(mut out, w.reader.at)
+    put_rows(mut out, sorted(w.reader.rows()))
+    put_rows(mut out, w.expected)
+    for r in w.replies {
+        put_cursor(mut out, r.news.since)
+        put_cursor(mut out, .Some(r.news.upto))
+        put_rows(mut out, r.truth)
+        match r.news.body {
+            .Reset { rows } => {
+                out.push(0)
+                put_rows(mut out, sorted(rows.clone()))
+            },
+            .Changes { set, gone } => {
+                out.push(1)
+                put_rows(mut out, sorted(set.clone()))
+                let left = gone.clone()
+                left.sort()
+                out.append_copy(left)
+            },
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Reading { priv slip: Slip }
+
+impl verify.Named<Act> for Reading {
+    fn action_name(m: Reading, a: Act) -> str {
+        match a {
+            .Set { .. } => "set", .Drop(_) => "drop", .Ask => "ask", .First => "first",
+            .Newest => "newest", .Lose => "lose", .Restart => "restart",
+        }
+    }
+}
+
+priv fn change(mut feed: Feed<u64, u64>, key: u64, value: Option<u64>) -> bool {
+    let source: Table<u64, u64> = Table.new()
+    for row in feed.table.rows() { source.set(row.0, row.1) }
+    let _ = source.commit()
+    if value is .Some(v) { source.set(key, v) } else { source.remove(key) }
+    let delta = source.commit()
+    if delta.is_empty() { return false }
+    (try feed.absorb(delta)).is_ok()
+}
+
+priv fn deliver(slip: Slip, mut w: World, move reply: Reply) {
+    if slip is .KeptGone && reply.news.body is .Changes { set, .. } {
+        reply.news.body = .Changes { set: set.clone(), gone: [] }
+    }
+    if slip is .AnyReply || slip is .SavedEarly { w.reader.at = reply.news.since }
+    let upto = reply.news.upto
+    if (try w.reader.take(move reply.news)).is_ok() { w.expected = reply.truth.clone() }
+    if slip is .SavedEarly { w.reader.at = .Some(upto) }
+}
+
+impl verify.Model<World, Act> for Reading {
+    fn init(m: Reading, mut out: Vec<World>) {
+        out.push(World { feed: Feed.new(1, 1), reader: Follower.new(), expected: [], replies: [] })
+    }
+
+    fn actions(m: Reading, s: World, mut out: Vec<Act>) {
+        if s.feed.now.version < LAST_VERSION {
+            for key in 0..2 {
+                for value in 0..2 - key { out.push(.Set { key, value }) }
+                out.push(.Drop(key))
+            }
+        }
+        if s.replies.len() < 2 { out.push(.Ask) }
+        if s.replies.len() > 0 {
+            out.push(.First)
+            out.push(.Lose)
+        }
+        if s.replies.len() > 1 { out.push(.Newest) }
+        if s.feed.now.epoch == 1 { out.push(.Restart) }
+    }
+
+    fn step(m: Reading, s: World, a: Act) -> Option<World> {
+        let w = s.clone()
+        match a {
+            .Set { key, value } => { if !change(mut w.feed, key, .Some(value)) { return .None } },
+            .Drop(key) => { if !change(mut w.feed, key, .None) { return .None } },
+            .Ask => {
+                let .Some(news) = w.feed.since(w.reader.cursor()) else { return .None }
+                if m.slip is .SavedEarly { w.reader.at = .Some(news.upto) }
+                w.replies.push(Reply { news, truth: sorted(w.feed.table.rows()) })
+            },
+            .First => {
+                let reply = (try w.replies.remove(0)).ok()
+                if reply is .Some(r) { deliver(m.slip, mut w, r.clone()) }
+            },
+            .Newest => {
+                let reply = (try w.replies.pop()).ok()
+                if reply is .Some(r) { deliver(m.slip, mut w, r.clone()) }
+            },
+            .Lose => { let _ = try w.replies.remove(0) },
+            .Restart => {
+                let next: Feed<u64, u64> = Feed.new(if m.slip is .SameEpoch { 1 } else { 2 }, 1)
+                let _ = try next.absorb(w.feed.table.all())
+                w.feed = next
+            },
+        }
+        if m.slip is .ForgotTrim { w.feed.oldest = 0 }
+        .Some(w)
+    }
+
+    fn check(m: Reading, s: World, mut out: Vec<verify.FailureId>) {
+        let rows = sorted(s.reader.rows())
+        if rows != s.expected { out.push(verify.FailureId.invariant("reader", .Custom("differs from the table at its cursor"))) }
+        if s.reader.at == .Some(s.feed.now) && rows != sorted(s.feed.table.rows()) {
+            out.push(verify.FailureId.invariant("reader", .Custom("says it is current and is not")))
+        }
+    }
+}
+
+priv fn read(slip: Slip) -> verify.Proof<Act> {
+    let spec = verify.spec<Reading, World, Act>(Reading { slip })
+    spec.try_explore(.{ name: "readers" }).verdict
+}
+
+test "a reader holds exactly the table at its cursor through lost, late and reordered replies and restarts" {
+    let proof = read(.None)
+    proof.assert_proved()
+    if proof is .Proved { stats: .Graph { states, .. } } { assert states > 10_000 }
+}
+
+test "each reader shortcut is caught" {
+    for slip in [Slip.SameEpoch, Slip.SavedEarly, Slip.AnyReply, Slip.ForgotTrim, Slip.KeptGone] {
+        assert read(slip) is .Violated { .. }
+    }
+}
+
+test "a reader far behind gets every row and one just behind gets the changes" {
+    let table: Table<str, u64> = Table.new()
+    let feed: Feed<str, u64> = Feed.new(7, 2)
+    for name in ["a", "b", "c", "d", "e"] {
+        table.set(name.clone(), 1)
+        feed.absorb(table.commit())?
+    }
+    let far = feed.since(.Some(Cursor { epoch: 7, version: 1 }))
+    assert far is .Some(News { body: .Reset { .. }, .. })
+    let near = feed.since(.Some(Cursor { epoch: 7, version: 4 }))
+    assert near is .Some(News { body: .Changes { .. }, .. })
+    assert feed.since(.Some(feed.cursor())) is .None
+}

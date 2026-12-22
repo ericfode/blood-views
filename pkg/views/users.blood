@@ -1,0 +1,20 @@
+namespace views
+
+priv fn users_of<J: Eq + Hash, K: Eq + Hash + Clone>(users: Map<J, Set<K>>, j: J) -> Vec<K> {
+    let .Some(set) = users.get_cloned(j) else { return [] }
+    set.items()
+}
+
+priv fn withdraw<J: Eq + Hash, K: Eq + Hash>(mut users: Map<J, Set<K>>, move key: K, move from_key: Option<J>) {
+    let .Some(j) = from_key else { return }
+    let keys = users.take_or(j, Set.new())
+    let _ = keys.remove(key)
+    if !keys.is_empty() { users.insert(move j, move keys) }
+}
+
+priv fn enlist<J: Eq + Hash, K: Eq + Hash>(mut users: Map<J, Set<K>>, move key: K, move to_key: Option<J>) {
+    let .Some(j) = to_key else { return }
+    let keys = users.take_or(j, Set.new())
+    let _ = keys.insert(move key)
+    users.insert(move j, move keys)
+}

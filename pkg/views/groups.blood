@@ -1,0 +1,72 @@
+namespace views
+
+pub trait Grouping<K, V, G, W> {
+    fn group(r: Self, key: K, value: V) -> Option<G> from {}
+    fn row(r: Self, group: G, members: [(K, V)]) -> Option<W> from {}
+}
+
+pub struct Groups<K, V, G, W, R> {
+    priv rule: R
+    priv rows: Map<K, V>
+    priv members: Map<G, Vec<(K, V)>>
+    priv results: Map<G, W>
+}
+
+pub fn Groups.new<K, V, G, W, R>(move rule: R) -> Groups<K, V, G, W, R> {
+    Groups { rule, rows: Map.new(), members: Map.new(), results: Map.new() }
+}
+
+pub fn Groups.apply<K: Ord + Eq + Hash + Clone, V: Eq + Clone, G: Eq + Hash + Clone, W: Eq + Clone, R: Grouping<K, V, G, W>>(
+    mut g: Groups<K, V, G, W, R>,
+    delta: Delta<K, V>,
+) -> Delta<G, W> fails { Drift } {
+    fits(g.rows, delta)?
+    let touched: Set<G> = Set.new()
+    for c in delta.changes {
+        if grouped<K, V, G, W, R>(g.rule, c.key, c.before) is .Some(old) {
+            let kept = g.members.take_or(old, [])
+            drop_member(mut kept, c.key)
+            g.members.insert(old.clone(), move kept)
+            let _ = touched.insert(move old)
+        }
+        if c.after is .Some(v) && grouped<K, V, G, W, R>(g.rule, c.key, c.after) is .Some(new) {
+            let kept = g.members.take_or(new, [])
+            add_member(mut kept, c.key.clone(), v.clone())
+            g.members.insert(new.clone(), move kept)
+            let _ = touched.insert(move new)
+        }
+    }
+    store(mut g.rows, delta)
+    let out: Delta<G, W> = Delta.none()
+    for group in move touched.items() {
+        let kept = g.members.take_or(group, [])
+        let now: Option<W> = if kept.is_empty() { .None } else { Grouping.row(g.rule, group, kept.view_of()) }
+        if !kept.is_empty() { g.members.insert(group.clone(), move kept) }
+        let was = g.results.get_cloned(group)
+        note(mut out, move group, move was, move now)
+    }
+    store(mut g.results, out)
+    out
+}
+
+priv fn grouped<K, V, G, W, R: Grouping<K, V, G, W>>(rule: R, key: K, value: Option<V>) -> Option<G> from {} {
+    if value is .Some(v) { Grouping.group(rule, key, v) } else { .None }
+}
+
+priv fn place<K: Ord, V>(members: Vec<(K, V)>, key: K) -> u64 {
+    let low: u64 = 0
+    let high = members.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if members[middle].0 < key { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn add_member<K: Ord, V>(mut members: Vec<(K, V)>, move key: K, move value: V) {
+    let _ = try members.insert(place(members, key), (key, value))
+}
+
+priv fn drop_member<K: Ord, V>(mut members: Vec<(K, V)>, key: K) {
+    let _ = try members.remove(place(members, key))
+}

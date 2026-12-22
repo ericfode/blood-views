@@ -1,0 +1,77 @@
+namespace views
+
+pub trait Amount {
+    fn plus(a: Self, b: Self) -> Self from {}
+    fn minus(a: Self, b: Self) -> Self from {}
+}
+
+impl Amount for i64 {
+    fn plus(a: i64, b: i64) -> i64 { a + b }
+    fn minus(a: i64, b: i64) -> i64 { a - b }
+}
+
+impl Amount for u64 {
+    fn plus(a: u64, b: u64) -> u64 { a + b }
+    fn minus(a: u64, b: u64) -> u64 { a - b }
+}
+
+pub trait Sharing<K, V, G, T> {
+    fn share(r: Self, key: K, value: V) -> Option<(G, T)> from {}
+}
+
+@derive(Eq)
+pub struct Total<T> {
+    pub count: u64
+    pub sum: T
+}
+
+pub struct Totals<G, T, R> {
+    priv rule: R
+    priv groups: Map<G, Total<T>>
+}
+
+pub fn Totals.new<G, T, R>(move rule: R) -> Totals<G, T, R> { Totals { rule, groups: Map.new() } }
+
+pub fn Totals.apply<K, V, G: Eq + Hash + Clone, T: Eq + Clone + Amount, R: Sharing<K, V, G, T>>(
+    mut t: Totals<G, T, R>,
+    delta: Delta<K, V>,
+) -> Delta<G, Total<T>> fails { Drift } {
+    let next: Map<G, Option<Total<T>>> = Map.new()
+    for c in delta.changes {
+        let .Some(part) = shared<K, V, G, T, R>(t.rule, c.key, c.after) else { continue }
+        let (group, sum) = part
+        let now = next.remove(group) ?? t.groups.get_cloned(group)
+        next.insert(move group, .Some(raised(move now, move sum)))
+    }
+    for i in 0..delta.changes.len() {
+        let .Some(part) = shared<K, V, G, T, R>(t.rule, delta.changes[i].key, delta.changes[i].before) else { continue }
+        let (group, sum) = part
+        let now = next.remove(group) ?? t.groups.get_cloned(group)
+        let .Some(total) = now else { fail Drift { at: i } }
+        next.insert(move group, lowered(total, sum))
+    }
+    let out: Delta<G, Total<T>> = Delta.none()
+    for entry in move next.into_entries() {
+        let (group, now) = entry
+        let was = t.groups.get_cloned(group)
+        note(mut out, move group, move was, move now)
+    }
+    store(mut t.groups, out)
+    out
+}
+
+pub fn Totals.get_view<G: Eq + Hash, T, R>(t: Totals<G, T, R>, group: G) -> Option<view Total<T>> { t.groups.get_view(group) }
+
+priv fn shared<K, V, G, T, R: Sharing<K, V, G, T>>(rule: R, key: K, value: Option<V>) -> Option<(G, T)> from {} {
+    if value is .Some(v) { Sharing.share(rule, key, v) } else { .None }
+}
+
+priv fn raised<T: Amount>(move now: Option<Total<T>>, move sum: T) -> Total<T> {
+    let .Some(total) = now else { return Total { count: 1, sum } }
+    Total { count: total.count + 1, sum: Amount.plus(total.sum, sum) }
+}
+
+priv fn lowered<T: Amount>(total: Total<T>, sum: T) -> Option<Total<T>> {
+    if total.count == 1 { return .None }
+    .Some(Total { count: total.count - 1, sum: Amount.minus(total.sum, sum) })
+}

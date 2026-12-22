@@ -1,0 +1,73 @@
+namespace views
+
+pub trait Looking<K, V, J, U, W> {
+    fn key(r: Self, key: K, value: V) -> Option<J> from {}
+    fn found(r: Self, key: K, value: V, other: U) -> Option<W> from {}
+    fn missing(r: Self, key: K, value: V) -> Option<W> from {} { .None }
+}
+
+pub struct Lookup<K, V, J, U, R> {
+    priv rule: R
+    priv left: Map<K, V>
+    priv right: Map<J, U>
+    priv users: Map<J, Set<K>>
+}
+
+pub fn Lookup.new<K, V, J, U, R>(move rule: R) -> Lookup<K, V, J, U, R> {
+    Lookup { rule, left: Map.new(), right: Map.new(), users: Map.new() }
+}
+
+pub fn Lookup.apply<K: Eq + Hash + Clone, V: Eq + Clone, J: Eq + Hash + Clone, U: Eq + Clone, W: Eq, R: Looking<K, V, J, U, W>>(
+    mut l: Lookup<K, V, J, U, R>,
+    left: Delta<K, V>,
+    right: Delta<J, U>,
+) -> Delta<K, W> fails { Drift } {
+    fits(l.left, left)?
+    fits(l.right, right)?
+    let touched = affected(l, left, right)
+    let before: Vec<(K, Option<W>)> = Vec.with_capacity(touched.len())
+    for k in move touched {
+        let was = looked<K, V, J, U, W, R>(l, k)
+        before.push((k, was))
+    }
+    for c in left.changes {
+        let old = wanted<K, V, J, U, W, R>(l.rule, c.key, c.before)
+        let new = wanted<K, V, J, U, W, R>(l.rule, c.key, c.after)
+        if old != new {
+            withdraw(mut l.users, c.key.clone(), move old)
+            enlist(mut l.users, c.key.clone(), move new)
+        }
+    }
+    store(mut l.left, left)
+    store(mut l.right, right)
+    let out: Delta<K, W> = Delta.none()
+    for entry in move before {
+        let (k, was) = entry
+        let now = looked<K, V, J, U, W, R>(l, k)
+        note(mut out, move k, move was, move now)
+    }
+    out
+}
+
+priv fn affected<K: Eq + Hash + Clone, V, J: Eq + Hash, U, R>(l: Lookup<K, V, J, U, R>, left: Delta<K, V>, right: Delta<J, U>) -> Vec<K> {
+    let out: Set<K> = Set.new()
+    for c in left.changes { let _ = out.insert(c.key.clone()) }
+    for c in right.changes {
+        let using = users_of(l.users, c.key)
+        for k in move using { let _ = out.insert(move k) }
+    }
+    out.items()
+}
+
+priv fn looked<K: Eq + Hash, V, J: Eq + Hash, U, W, R: Looking<K, V, J, U, W>>(l: Lookup<K, V, J, U, R>, key: K) -> Option<W> from {} {
+    let .Some(at) = l.left.index_of_opt(key) else { return .None }
+    let wants = Looking.key(l.rule, key, l.left.values_view()[at])
+    if wants is .Some(j) && l.right.index_of_opt(j) is .Some(other) {
+        return Looking.found(l.rule, key, l.left.values_view()[at], l.right.values_view()[other])
+    }
+    Looking.missing(l.rule, key, l.left.values_view()[at])
+}
+
+priv fn wanted<K, V, J, U, W, R: Looking<K, V, J, U, W>>(rule: R, key: K, value: Option<V>) -> Option<J> from {} {
+    if value is .Some(v) { Looking.key(rule, key, v) } else { .None }
+}

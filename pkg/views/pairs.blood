@@ -1,0 +1,98 @@
+namespace views
+
+pub trait Pairing<K, V, L, U, J, W> {
+    fn left_key(r: Self, key: K, value: V) -> Option<J> from {}
+    fn right_key(r: Self, key: L, value: U) -> Option<J> from {}
+    fn row(r: Self, left_key: K, left: V, right_key: L, right: U) -> Option<W> from {}
+}
+
+pub struct Pairs<K, V, L, U, J, R> {
+    priv rule: R
+    priv left: Map<K, V>
+    priv right: Map<L, U>
+    priv left_users: Map<J, Set<K>>
+    priv right_users: Map<J, Set<L>>
+}
+
+pub fn Pairs.new<K, V, L, U, J, R>(move rule: R) -> Pairs<K, V, L, U, J, R> {
+    Pairs { rule, left: Map.new(), right: Map.new(), left_users: Map.new(), right_users: Map.new() }
+}
+
+pub fn Pairs.apply<K: Eq + Hash + Clone, V: Eq + Clone, L: Eq + Hash + Clone, U: Eq + Clone, J: Eq + Hash, W: Eq, R: Pairing<K, V, L, U, J, W>>(
+    mut p: Pairs<K, V, L, U, J, R>,
+    left: Delta<K, V>,
+    right: Delta<L, U>,
+) -> Delta<(K, L), W> fails { Drift } {
+    fits(p.left, left)?
+    fits(p.right, right)?
+    let touched: Set<(K, L)> = Set.new()
+    gather<K, V, L, U, J, W, R>(mut touched, p, left, right, false)
+    let before: Map<(K, L), Option<W>> = Map.new()
+    for pair in move touched.items() {
+        let was = paired<K, V, L, U, J, W, R>(p, pair.0, pair.1)
+        before.insert(move pair, move was)
+    }
+    for c in left.changes {
+        withdraw(mut p.left_users, c.key.clone(), left_link<K, V, L, U, J, W, R>(p.rule, c.key, c.before))
+        enlist(mut p.left_users, c.key.clone(), left_link<K, V, L, U, J, W, R>(p.rule, c.key, c.after))
+    }
+    for c in right.changes {
+        withdraw(mut p.right_users, c.key.clone(), right_link<K, V, L, U, J, W, R>(p.rule, c.key, c.before))
+        enlist(mut p.right_users, c.key.clone(), right_link<K, V, L, U, J, W, R>(p.rule, c.key, c.after))
+    }
+    store(mut p.left, left)
+    store(mut p.right, right)
+    let now_touched: Set<(K, L)> = Set.new()
+    gather<K, V, L, U, J, W, R>(mut now_touched, p, left, right, true)
+    for pair in move now_touched.items() {
+        if !before.contains(pair) { before.insert(move pair, .None) }
+    }
+    let out: Delta<(K, L), W> = Delta.none()
+    for entry in move before.into_entries() {
+        let (pair, was) = entry
+        let now = paired<K, V, L, U, J, W, R>(p, pair.0, pair.1)
+        note(mut out, move pair, move was, move now)
+    }
+    out
+}
+
+priv fn gather<K: Eq + Hash + Clone, V, L: Eq + Hash + Clone, U, J: Eq + Hash, W, R: Pairing<K, V, L, U, J, W>>(
+    mut touched: Set<(K, L)>,
+    p: Pairs<K, V, L, U, J, R>,
+    left: Delta<K, V>,
+    right: Delta<L, U>,
+    after: bool,
+) {
+    for c in left.changes {
+        let link = left_link<K, V, L, U, J, W, R>(p.rule, c.key, if after { c.after } else { c.before })
+        if link is .Some(j) {
+            for other in move users_of(p.right_users, j) { let _ = touched.insert((c.key.clone(), other)) }
+        }
+    }
+    for c in right.changes {
+        let link = right_link<K, V, L, U, J, W, R>(p.rule, c.key, if after { c.after } else { c.before })
+        if link is .Some(j) {
+            for other in move users_of(p.left_users, j) { let _ = touched.insert((other, c.key.clone())) }
+        }
+    }
+}
+
+priv fn paired<K: Eq + Hash, V, L: Eq + Hash, U, J: Eq, W, R: Pairing<K, V, L, U, J, W>>(
+    p: Pairs<K, V, L, U, J, R>,
+    left_key: K,
+    right_key: L,
+) -> Option<W> from {} {
+    let .Some(a) = p.left.index_of_opt(left_key) else { return .None }
+    let .Some(b) = p.right.index_of_opt(right_key) else { return .None }
+    let link = Pairing.left_key(p.rule, left_key, p.left.values_view()[a])
+    if link is .None || link != Pairing.right_key(p.rule, right_key, p.right.values_view()[b]) { return .None }
+    Pairing.row(p.rule, left_key, p.left.values_view()[a], right_key, p.right.values_view()[b])
+}
+
+priv fn left_link<K, V, L, U, J, W, R: Pairing<K, V, L, U, J, W>>(rule: R, key: K, value: Option<V>) -> Option<J> from {} {
+    if value is .Some(v) { Pairing.left_key(rule, key, v) } else { .None }
+}
+
+priv fn right_link<K, V, L, U, J, W, R: Pairing<K, V, L, U, J, W>>(rule: R, key: L, value: Option<U>) -> Option<J> from {} {
+    if value is .Some(v) { Pairing.right_key(rule, key, v) } else { .None }
+}

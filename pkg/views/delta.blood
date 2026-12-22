@@ -1,0 +1,47 @@
+namespace views
+
+@derive(Eq)
+pub struct Change<K, V> {
+    pub key: K
+    pub before: Option<V>
+    pub after: Option<V>
+}
+
+pub struct Delta<K, V> {
+    priv changes: Vec<Change<K, V>>
+}
+
+@derive(Copy, Eq)
+pub struct Repeated {
+    pub at: u64
+}
+
+@derive(Copy, Eq)
+pub struct Drift {
+    pub at: u64
+}
+
+pub fn Delta.none<K, V>() -> Delta<K, V> { Delta { changes: [] } }
+
+pub fn Delta.arrivals<K: Eq + Hash + Clone, V>(move rows: Vec<(K, V)>) -> Delta<K, V> fails { Repeated } {
+    let seen: Set<K> = Set.new()
+    for i in 0..rows.len() {
+        if !seen.insert(rows[i].0.clone()) { fail Repeated { at: i } }
+    }
+    let changes: Vec<Change<K, V>> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let (key, value) = row
+        changes.push(Change { key, before: .None, after: .Some(value) })
+    }
+    Delta { changes }
+}
+
+pub fn Delta.changes<K, V>(d: Delta<K, V>) -> [Change<K, V>] { d.changes.view_of() }
+
+pub fn Delta.len<K, V>(d: Delta<K, V>) -> u64 { d.changes.len() }
+
+pub fn Delta.is_empty<K, V>(d: Delta<K, V>) -> bool { d.changes.is_empty() }
+
+priv fn note<K, V: Eq>(mut d: Delta<K, V>, move key: K, move before: Option<V>, move after: Option<V>) {
+    if before != after { d.changes.push(Change { key, before, after }) }
+}
