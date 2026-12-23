@@ -1,11 +1,11 @@
-namespace views.board_tests
+namespace views
 
 priv const ABSENT: u64 = 0
 
 @derive(Copy)
 priv struct Kept {}
 
-impl views.Selecting<u64, u64, u64> for Kept {
+impl Selecting<u64, u64, u64> for Kept {
     fn row(r: Kept, key: u64, value: u64) -> Option<u64> { if value == ABSENT { .None } else { .Some(value) } }
 }
 
@@ -14,7 +14,7 @@ priv fn link_of(value: u64) -> Option<u64> { if value % 4 == 3 { .None } else { 
 @derive(Copy)
 priv struct Joined {}
 
-impl views.Looking<u64, u64, u64, u64, u64> for Joined {
+impl Looking<u64, u64, u64, u64, u64> for Joined {
     fn key(r: Joined, key: u64, value: u64) -> Option<u64> { link_of(value) }
     fn found(r: Joined, key: u64, value: u64, other: u64) -> Option<u64> { looked_row(value, other) }
     fn missing(r: Joined, key: u64, value: u64) -> Option<u64> { looked_row(value, 0) }
@@ -25,7 +25,7 @@ priv fn looked_row(value: u64, found: u64) -> Option<u64> { if found == 2 { .Non
 @derive(Copy)
 priv struct Matched {}
 
-impl views.Pairing<u64, u64, u64, u64, u64, u64> for Matched {
+impl Pairing<u64, u64, u64, u64, u64, u64> for Matched {
     fn left_key(r: Matched, key: u64, value: u64) -> Option<u64> { link_of(value) }
     fn right_key(r: Matched, key: u64, value: u64) -> Option<u64> { link_of(value) }
     fn row(r: Matched, left_key: u64, left: u64, right_key: u64, right: u64) -> Option<u64> { paired_row(left, right) }
@@ -36,7 +36,7 @@ priv fn paired_row(left: u64, right: u64) -> Option<u64> { if left == 2 && right
 @derive(Copy)
 priv struct ByLink {}
 
-impl views.Sharing<u64, u64, u64, i64> for ByLink {
+impl Sharing<u64, u64, u64, i64> for ByLink {
     fn share(r: ByLink, key: u64, value: u64) -> Option<(u64, i64)> {
         if value % 5 == 0 { .None } else { .Some((value % 2, value.to_i64() - 300)) }
     }
@@ -45,7 +45,7 @@ impl views.Sharing<u64, u64, u64, i64> for ByLink {
 @derive(Copy)
 priv struct Lowest {}
 
-impl views.Grouping<u64, u64, u64, (u64, u64)> for Lowest {
+impl Grouping<u64, u64, u64, (u64, u64)> for Lowest {
     fn group(r: Lowest, key: u64, value: u64) -> Option<u64> { if value % 7 == 0 { .None } else { .Some(value % 3) } }
     fn row(r: Lowest, group: u64, members: [(u64, u64)]) -> Option<(u64, u64)> { lowest(members) }
 }
@@ -64,6 +64,36 @@ priv struct Seen {
     priv paired: Vec<((u64, u64), u64)>
     priv totals: Vec<(u64, (u64, i64))>
     priv lowest: Vec<(u64, (u64, u64))>
+    priv held: Held
+    priv sound: bool
+}
+
+@derive(Eq, Ord, Hash)
+priv struct Held {
+    priv lookup_users: Vec<(u64, Vec<u64>)>
+    priv left_users: Vec<(u64, Vec<u64>)>
+    priv right_users: Vec<(u64, Vec<u64>)>
+    priv members: Vec<(u64, Vec<(u64, u64)>)>
+}
+
+priv fn linked(raw: Vec<u64>) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    for link in 0..3 {
+        let keys = [k for k in 0..raw.len() if raw[k] != ABSENT && link_of(raw[k]) == .Some(link)]
+        if !keys.is_empty() { out.push((link, keys)) }
+    }
+    out
+}
+
+priv fn users_in_order(users: Map<u64, Set<u64>>) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    for entry in users.entries() {
+        let keys = entry.1.items()
+        keys.sort()
+        out.push((entry.0, keys))
+    }
+    out.sort()
+    out
 }
 
 priv fn from_scratch(move left: Vec<u64>, move right: Vec<u64>) -> Seen {
@@ -92,12 +122,16 @@ priv fn from_scratch(move left: Vec<u64>, move right: Vec<u64>) -> Seen {
         if count > 0 { totals.push((parity, (count, sum))) }
     }
     let low: Vec<(u64, (u64, u64))> = []
+    let grouped_rows: Vec<(u64, Vec<(u64, u64)>)> = []
     for third in 0..3 {
         let members: Vec<(u64, u64)> = []
         for row in looked { if row.1 % 7 != 0 && row.1 % 3 == third { members.push(row) } }
-        if members.len() > 0 && lowest(members) is .Some(best) { low.push((third, best)) }
+        if members.is_empty() { continue }
+        if lowest(members) is .Some(best) { low.push((third, best)) }
+        grouped_rows.push((third, members))
     }
-    Seen { left, right, looked, paired, totals, lowest: low }
+    let held = Held { lookup_users: linked(left), left_users: linked(left), right_users: linked(right), members: grouped_rows }
+    Seen { left, right, looked, paired, totals, lowest: low, held, sound: true }
 }
 
 @derive(Copy, Eq)
@@ -105,19 +139,20 @@ priv enum Bug { None, OneSide, NoRemovals, LateRight }
 
 priv struct Board {
     priv bug: Bug
+    priv sound: bool
     priv raw_left: Vec<u64>
     priv raw_right: Vec<u64>
-    priv left: views.Table<u64, u64>
-    priv right: views.Table<u64, u64>
-    priv kept: views.Select<Kept>
-    priv joined: views.Lookup<u64, u64, u64, u64, Joined>
-    priv matched: views.Pairs<u64, u64, u64, u64, u64, Matched>
-    priv by_link: views.Totals<u64, i64, ByLink>
-    priv lowest: views.Groups<u64, u64, u64, (u64, u64), Lowest>
-    priv looked_rows: views.Table<u64, u64>
-    priv paired_rows: views.Table<(u64, u64), u64>
-    priv total_rows: views.Table<u64, views.Total<i64>>
-    priv lowest_rows: views.Table<u64, (u64, u64)>
+    priv left: Table<u64, u64>
+    priv right: Table<u64, u64>
+    priv kept: Select<Kept>
+    priv joined: Lookup<u64, u64, u64, u64, Joined>
+    priv matched: Pairs<u64, u64, u64, u64, u64, Matched>
+    priv by_link: Totals<u64, i64, ByLink>
+    priv lowest: Groups<u64, u64, u64, (u64, u64), Lowest>
+    priv looked_rows: Table<u64, u64>
+    priv paired_rows: Table<(u64, u64), u64>
+    priv total_rows: Table<u64, Total<i64>>
+    priv lowest_rows: Table<u64, (u64, u64)>
 }
 
 priv fn zeros(n: u64) -> Vec<u64> {
@@ -128,25 +163,25 @@ priv fn zeros(n: u64) -> Vec<u64> {
 
 priv fn board(bug: Bug, left: u64, right: u64) -> Board {
     Board {
-        bug, raw_left: zeros(left), raw_right: zeros(right),
-        left: views.Table.new(), right: views.Table.new(),
-        kept: views.Select.new(Kept {}), joined: views.Lookup.new(Joined {}), matched: views.Pairs.new(Matched {}),
-        by_link: views.Totals.new(ByLink {}), lowest: views.Groups.new(Lowest {}),
-        looked_rows: views.Table.new(), paired_rows: views.Table.new(), total_rows: views.Table.new(), lowest_rows: views.Table.new(),
+        bug, sound: true, raw_left: zeros(left), raw_right: zeros(right),
+        left: Table.new(), right: Table.new(),
+        kept: Select.new(Kept {}), joined: Lookup.new(Joined {}), matched: Pairs.new(Matched {}),
+        by_link: Totals.new(ByLink {}), lowest: Groups.new(Lowest {}),
+        looked_rows: Table.new(), paired_rows: Table.new(), total_rows: Table.new(), lowest_rows: Table.new(),
     }
 }
 
-priv fn write(mut raw: Vec<u64>, mut table: views.Table<u64, u64>, key: u64, value: u64) {
+priv fn write(mut raw: Vec<u64>, mut table: Table<u64, u64>, key: u64, value: u64) {
     raw[key] = value
     table.set(key, value)
 }
 
-priv fn settle(mut b: Board) fails { views.Drift } {
+priv fn settle(mut b: Board) fails { Drift } {
     let left_raw = b.left.commit()
     let right_raw = b.right.commit()
     let left = b.kept.apply(left_raw)
     let right = b.kept.apply(right_raw)
-    let nothing: views.Delta<u64, u64> = views.Delta.none()
+    let nothing: Delta<u64, u64> = Delta.none()
     if b.bug is .OneSide && !left.is_empty() { return advance(mut b, left, nothing)? }
     if b.bug is .LateRight {
         advance(mut b, left, nothing)?
@@ -156,16 +191,30 @@ priv fn settle(mut b: Board) fails { views.Drift } {
     advance(mut b, left, right)?
 }
 
-priv fn advance(mut b: Board, left: views.Delta<u64, u64>, right: views.Delta<u64, u64>) fails { views.Drift } {
+priv fn advance(mut b: Board, left: Delta<u64, u64>, right: Delta<u64, u64>) fails { Drift } {
     let looked = b.joined.apply(left, right)?
     b.looked_rows.absorb(looked)?
     let paired = b.matched.apply(left, right)?
     b.paired_rows.absorb(paired)?
     let onward = if b.bug is .NoRemovals { b.looked_rows.all() } else { move looked }
-    let totals = b.by_link.apply(onward)?
+    let totals = b.by_link.apply(onward) catch { TooLarge { at } => fail Drift { at }, _ => ? }
     b.total_rows.absorb(totals)?
     let low = b.lowest.apply(onward)?
     b.lowest_rows.absorb(low)?
+    if b.bug is .None { b.sound = b.sound && net(onward) && net(paired) && net(totals) && net(low) && refused_again(mut b, left, right, onward, low) }
+}
+
+priv fn net<K: Eq + Hash + Clone, V: Eq>(delta: Delta<K, V>) -> bool {
+    let seen: Set<K> = Set.new()
+    for c in delta.changes { if c.before == c.after || !seen.insert(c.key.clone()) { return false } }
+    true
+}
+
+priv fn refused_again(mut b: Board, left: Delta<u64, u64>, right: Delta<u64, u64>, looked: Delta<u64, u64>, low: Delta<u64, (u64, u64)>) -> bool {
+    let rejoined: Option<Delta<u64, u64>> = try b.joined.apply(left, right)
+    let rematched: Option<Delta<(u64, u64), u64>> = try b.matched.apply(left, right)
+    let joined = (left.is_empty() && right.is_empty()) || (rejoined is .None && rematched is .None)
+    joined && (looked.is_empty() || (try b.lowest.apply(looked)).is_err()) && (low.is_empty() || (try b.lowest_rows.absorb(low)).is_err())
 }
 
 priv fn seen(b: Board) -> Seen {
@@ -174,11 +223,22 @@ priv fn seen(b: Board) -> Seen {
     let paired = b.paired_rows.rows()
     paired.sort()
     let totals: Vec<(u64, (u64, i64))> = []
-    for row in b.total_rows.rows() { totals.push((row.0, (row.1.count, row.1.sum))) }
+    for row in b.total_rows.rows() {
+        let count: u64 = row.1.count
+        totals.push((row.0, (count, row.1.sum)))
+    }
     totals.sort()
     let low = b.lowest_rows.rows()
     low.sort()
-    Seen { left: b.raw_left.clone(), right: b.raw_right.clone(), looked, paired, totals, lowest: low }
+    let members = b.lowest.members.entries()
+    members.sort()
+    let held = Held {
+        lookup_users: users_in_order(b.joined.users),
+        left_users: users_in_order(b.matched.left_users),
+        right_users: users_in_order(b.matched.right_users),
+        members,
+    }
+    Seen { left: b.raw_left.clone(), right: b.raw_right.clone(), looked, paired, totals, lowest: low, held, sound: b.sound }
 }
 
 @derive(Copy, Eq, Hash)
@@ -222,7 +282,7 @@ impl verify.Sut<Seen, Batch> for Board {
     fn apply(mut sut: Board, a: Batch) fails { verify.Refused } {
         if a.left is .Some(w) { write(mut sut.raw_left, mut sut.left, w.0, w.1) }
         if a.right is .Some(w) { write(mut sut.raw_right, mut sut.right, w.0, w.1) }
-        settle(mut sut) catch { views.Drift { .. } => fail verify.Refused {} }
+        settle(mut sut) catch { Drift { .. } => fail verify.Refused {} }
     }
 
     fn observe(sut: Board) -> Seen { seen(sut) }

@@ -107,7 +107,9 @@ priv fn touch_one(
     let delta = table.commit()
     let nothing: views.Delta<u64, u64> = views.Delta.none()
     let looked: views.Delta<u64, u64> = owned.apply(delta, nothing) catch { views.Drift { .. } => views.Delta.none() }
-    let summed: views.Delta<u64, views.Total<u64>> = sums.apply(looked) catch { views.Drift { .. } => views.Delta.none() }
+    let summed: views.Delta<u64, views.Total<u64>> = sums.apply(looked) catch {
+        views.Drift { .. } | views.TooLarge { .. } => views.Delta.none(),
+    }
     summed.len()
 }
 
@@ -148,9 +150,57 @@ test "a removal from a group that is not there is refused and leaves the totals"
     table.remove(1)
     table.set(2, 20)
     let late = table.commit()
-    assert (try sums.apply(late)) is .Err(_)
+    let refused: Option<views.Delta<u64, views.Total<u64>>> = try sums.apply(late)
+    assert refused is .None
     assert sums.get_view(2) is .None
     let _ = sums.apply(missed)?
     let _ = sums.apply(late)?
     assert sums.get_view(1) is .None && sums.get_view(2) is .Some(t) && t.sum == 20
+}
+
+priv struct Batch {
+    priv missed: views.Delta<u64, u64>
+    priv late: views.Delta<u64, u64>
+}
+
+priv fn missed_then_late(rows: Vec<(u64, u64)>, next: Vec<(u64, u64)>) -> Batch fails { views.Repeated } {
+    let table: views.Table<u64, u64> = views.Table.new()
+    table.replace_all(rows.clone())?
+    let missed = table.commit()
+    table.replace_all(next.clone())?
+    Batch { missed, late: table.commit() }
+}
+
+priv fn sums_of(move rows: Vec<(u64, u64)>) -> views.Totals<u64, u64, Bucket> fails { views.Repeated, views.Drift, views.TooLarge } {
+    let sums: views.Totals<u64, u64, Bucket> = views.Totals.new(Bucket {})
+    let _: views.Delta<u64, views.Total<u64>> = sums.apply(views.Delta.arrivals(rows)?)?
+    sums
+}
+
+priv fn refusal(mut sums: views.Totals<u64, u64, Bucket>, delta: views.Delta<u64, u64>) -> str {
+    let _: views.Delta<u64, views.Total<u64>> = sums.apply(delta) catch {
+        views.Drift { at } => return "drift $at",
+        views.TooLarge { at } => return "too large $at",
+    }
+    "none"
+}
+
+test "a removal larger than what the group holds is refused and not a trap" {
+    let sums = sums_of([(2, 1), (1002, 1)])?
+    let bad = missed_then_late([(2, 50)], [])?
+    assert refusal(mut sums, bad.late) == "drift 0"
+    assert sums.get_view(2) is .Some(t) && t.count == 2 && t.sum == 2
+}
+
+test "the last member must take the whole sum with it" {
+    let sums = sums_of([(2, 60)])?
+    let bad = missed_then_late([(2, 50)], [])?
+    assert refusal(mut sums, bad.late) == "drift 0"
+    assert sums.get_view(2) is .Some(t) && t.count == 1 && t.sum == 60
+}
+
+test "a sum past the range is refused and leaves the totals" {
+    let sums = sums_of([(1, 18_446_744_073_709_551_615)])?
+    assert refusal(mut sums, views.Delta.arrivals([(2, 5), (1001, 1)])?) == "too large 1"
+    assert sums.get_view(2) is .None && sums.get_view(1) is .Some(t) && t.count == 1
 }

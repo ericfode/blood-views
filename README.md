@@ -15,10 +15,10 @@ blood pkg add github:ericfode/blood-views@v0.1.0 --path pkg/views
 | `Select` | Filters and maps rows. Rule: `Selecting`. |
 | `Lookup` | Joins each row to one row of another table by key. Rule: `Looking`, with `found` and `missing`. Without `missing` it is an inner join. |
 | `Pairs` | Joins every left row to every right row with the same link. Rule: `Pairing`. |
-| `Totals` | A count and an exact sum for each group. Rule: `Sharing`. Implement `Amount` to sum your own type. |
+| `Totals` | A count and an exact sum for each group. Rule: `Sharing`. Implement `Amount` to sum your own type, and answer `.None` where a result does not fit it. |
 | `Groups` | Any result for each group, such as a minimum or a ranking, from its members in key order. Rule: `Grouping`. |
 | `Feed` | Keeps a view for readers. `since(cursor)` returns the changes, all rows if the reader is too far behind, or nothing if it is current. |
-| `Follower` | A reader's copy. `take` refuses news that does not start at its cursor. |
+| `Follower` | A reader's copy. `take` refuses news that does not start at its cursor (`Gap`) and news that no feed could have sent (`Garbled`). It then stays as it was. |
 
 ## Example
 
@@ -69,13 +69,27 @@ test "the amount open for each customer" {
 
 ## Rules to keep
 
-- Give every change to every view that reads it, once. A view that holds rows fails with `Drift` when a change does not fit, and stays as it was. `Totals` keeps no rows, so it only notices a removal from a group that is not there.
+- Give every change to every view that reads it, once. A view that holds rows fails with `Drift` when a change does not fit, and stays as it was. `Totals` keeps no rows, so it only notices a removal that its groups cannot hold: from a group that is not there, of more than a `u64` sum has, or of the last member with another amount than what is left.
 - After `Drift`, build the views again and feed them `table.all()`.
+- `Totals` fails with `TooLarge` when a sum leaves its range, and stays as it was. It adds the arrivals of a delta before it takes away the departures.
 - When two inputs of a join change together, pass both deltas in one `apply`.
 - A rule may use only its arguments and its own fields. For a view that depends on time, make the time an input.
 - Give a `Feed` a new `epoch` each time it is built, for example the start time of the process. That is how a reader from before a restart is told to start again.
 - Row order in a `Table`, a `Delta` or a reset has no meaning.
 - Maps are not hardened against keys chosen by an attacker.
+
+## What you can rely on
+
+| Promise | Where it is stated |
+|---|---|
+| A group in `Totals` has at least one member | the type `Members` |
+| The version of a `Feed` only goes up | contract on `later` |
+| A `Follower` takes changes only within one epoch and only forward | the failure `Garbled`, since news can come from outside |
+| A delta names a key once and never a row that stayed the same | model |
+| A delta applies only to the rows it was made from | the failure `Drift`, and the model gives each delta twice |
+| Totals, groups and the indexes behind the joins equal a recount | model |
+
+A broken contract or type stops the program, so they state only what the library itself guarantees. Your rows, amounts and news give a failure instead. Two limits remain. A rule or an `Amount` of your own can stop the program by itself. `Members(n)` stops it when you make one from 0, so use `Members.check(n)` for a number from outside.
 
 ## Checks
 

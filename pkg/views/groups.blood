@@ -53,7 +53,9 @@ priv fn grouped<K, V, G, W, R: Grouping<K, V, G, W>>(rule: R, key: K, value: Opt
     if value is .Some(v) { Grouping.group(rule, key, v) } else { .None }
 }
 
-priv fn place<K: Ord, V>(members: Vec<(K, V)>, key: K) -> u64 {
+priv fn place<K: Ord, V>(members: Vec<(K, V)>, key: K) -> u64
+    ensures { at => at <= members.len() }
+{
     let low: u64 = 0
     let high = members.len()
     while low < high {

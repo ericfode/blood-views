@@ -34,9 +34,9 @@ pub fn Feed.new<K, V>(epoch: u64, keep: u64) -> Feed<K, V> {
 pub fn Feed.absorb<K: Eq + Hash + Clone, V: Eq + Clone>(mut f: Feed<K, V>, delta: Delta<K, V>) fails { Drift } {
     f.table.absorb(delta)?
     if delta.is_empty() { return }
-    f.now.version += 1
+    f.now = later(f.now)
     for c in delta.changes { f.marks.push((f.now.version, c.key.clone())) }
-    if f.marks.len() > f.keep * 2 { trim(mut f) }
+    if f.marks.len() > f.keep && f.marks.len() - f.keep > f.keep { trim(mut f) }
 }
 
 pub fn Feed.cursor<K, V>(f: Feed<K, V>) -> Cursor { f.now }
@@ -67,7 +67,15 @@ priv fn reset<K: Clone, V: Clone>(f: Feed<K, V>, since: Option<Cursor>) -> News<
     News { since, upto: f.now, body: .Reset { rows: f.table.rows() } }
 }
 
-priv fn trim<K: Clone, V>(mut f: Feed<K, V>) {
+priv fn later(now: Cursor) -> Cursor
+    ensures { next => next.epoch == now.epoch && next.version > now.version }
+{
+    Cursor { epoch: now.epoch, version: now.version + 1 }
+}
+
+priv fn trim<K: Clone, V>(mut f: Feed<K, V>)
+    requires f.marks.len() > f.keep
+{
     let drop = f.marks.len() - f.keep
     f.oldest = f.marks[drop - 1].0
     let kept: Vec<(u64, K)> = f.marks.slice(drop, f.marks.len())
@@ -84,6 +92,9 @@ pub struct Gap {
     pub have: Option<Cursor>
 }
 
+@derive(Copy, Eq)
+pub enum Garbled { NotForward, RepeatedKey }
+
 pub fn Follower.new<K, V>() -> Follower<K, V> { Follower { rows: Map.new(), at: .None } }
 
 pub fn Follower.cursor<K, V>(f: Follower<K, V>) -> Option<Cursor> { f.at }
@@ -92,25 +103,40 @@ pub fn Follower.rows<K: Clone, V: Clone>(f: Follower<K, V>) -> Vec<(K, V)> { f.r
 
 pub fn Follower.get_view<K: Eq + Hash, V>(f: Follower<K, V>, key: K) -> Option<view V> { f.rows.get_view(key) }
 
-pub fn Follower.take<K: Eq + Hash, V>(mut f: Follower<K, V>, move news: News<K, V>) fails { Gap } {
+pub fn Follower.take<K: Eq + Hash + Clone, V>(mut f: Follower<K, V>, move news: News<K, V>) fails { Gap, Garbled } {
     let since = news.since
     let upto = news.upto
     if since != f.at { fail Gap { have: f.at } }
     match move news.body {
         .Reset { rows } => {
+            if repeats(rows, []) { fail Garbled.RepeatedKey }
             f.rows.clear()
-            for row in move rows {
-                let (key, value) = row
-                f.rows.insert(move key, move value)
-            }
+            put_all(mut f.rows, move rows)
         },
         .Changes { set, gone } => {
-            for row in move set {
-                let (key, value) = row
-                f.rows.insert(move key, move value)
-            }
+            if !moves_forward(since, upto) { fail Garbled.NotForward }
+            if repeats(set, gone) { fail Garbled.RepeatedKey }
+            put_all(mut f.rows, move set)
             for key in gone { let _ = f.rows.remove(key) }
         },
     }
     f.at = .Some(upto)
+}
+
+priv fn moves_forward(since: Option<Cursor>, upto: Cursor) -> bool {
+    since is .Some(from_here) && from_here.epoch == upto.epoch && from_here.version < upto.version
+}
+
+priv fn repeats<K: Eq + Hash + Clone, V>(rows: Vec<(K, V)>, others: Vec<K>) -> bool {
+    let seen: Set<K> = Set.new()
+    for i in 0..rows.len() { if !seen.insert(rows[i].0.clone()) { return true } }
+    for key in others { if !seen.insert(key.clone()) { return true } }
+    false
+}
+
+priv fn put_all<K: Eq + Hash, V>(mut into_rows: Map<K, V>, move rows: Vec<(K, V)>) {
+    for row in move rows {
+        let (key, value) = row
+        into_rows.insert(move key, move value)
+    }
 }
