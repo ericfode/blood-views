@@ -18,6 +18,7 @@ priv struct World {
     priv reader: Follower<u64, u64>
     priv expected: Vec<(u64, u64)>
     priv replies: Vec<Reply>
+    priv went_back: bool
 }
 
 impl Eq for World {
@@ -46,7 +47,7 @@ priv fn put_cursor(mut out: Vec<u64>, cursor: Option<Cursor>) {
 }
 
 priv fn print_of(w: World) -> Vec<u64> {
-    let out: Vec<u64> = [w.feed.oldest]
+    let out: Vec<u64> = [w.feed.oldest, if w.went_back { 1 } else { 0 }]
     put_cursor(mut out, .Some(w.feed.now))
     put_rows(mut out, sorted(w.feed.table.rows()))
     put_rows(mut out, w.feed.marks)
@@ -86,6 +87,15 @@ impl verify.Named<Act> for Reading {
     }
 }
 
+priv fn ordered(feed: Feed<u64, u64>) -> bool {
+    let last = feed.oldest
+    for mark in feed.marks {
+        if mark.0 < last { return false }
+        last = mark.0
+    }
+    last <= feed.now.version
+}
+
 priv fn change(mut feed: Feed<u64, u64>, key: u64, value: Option<u64>) -> bool {
     let source: Table<u64, u64> = Table.new()
     for row in feed.table.rows() { source.set(row.0, row.1) }
@@ -102,13 +112,18 @@ priv fn deliver(slip: Slip, mut w: World, move reply: Reply) {
     }
     if slip is .AnyReply || slip is .SavedEarly { w.reader.at = reply.news.since }
     let upto = reply.news.upto
-    if (try w.reader.take(move reply.news)).is_ok() { w.expected = reply.truth.clone() }
+    let was = w.reader.at
+    let taken: Option<()> = try w.reader.take(move reply.news)
+    if taken is .Some(_) {
+        w.expected = reply.truth.clone()
+        if was is .Some(c) && upto <= c { w.went_back = true }
+    }
     if slip is .SavedEarly { w.reader.at = .Some(upto) }
 }
 
 impl verify.Model<World, Act> for Reading {
     fn init(m: Reading, mut out: Vec<World>) {
-        out.push(World { feed: Feed.new(1, 1), reader: Follower.new(), expected: [], replies: [] })
+        out.push(World { feed: Feed.new(1, 1), reader: Follower.new(), expected: [], replies: [], went_back: false })
     }
 
     fn actions(m: Reading, s: World, mut out: Vec<Act>) {
@@ -157,6 +172,8 @@ impl verify.Model<World, Act> for Reading {
     }
 
     fn check(m: Reading, s: World, mut out: Vec<verify.FailureId>) {
+        if !ordered(s.feed) { out.push(verify.FailureId.invariant("feed", .Custom("marks are not in order between the oldest and the newest version"))) }
+        if s.went_back { out.push(verify.FailureId.invariant("reader", .Custom("took news that is not newer"))) }
         let rows = sorted(s.reader.rows())
         if rows != s.expected { out.push(verify.FailureId.invariant("reader", .Custom("differs from the table at its cursor"))) }
         if s.reader.at == .Some(s.feed.now) && rows != sorted(s.feed.table.rows()) {
@@ -194,4 +211,39 @@ test "a reader far behind gets every row and one just behind gets the changes" {
     let near = feed.since(.Some(Cursor { epoch: 7, version: 4 }))
     assert near is .Some(News { body: .Changes { .. }, .. })
     assert feed.since(.Some(feed.cursor())) is .None
+}
+
+priv fn refusal(mut reader: Follower<u64, u64>, since: Option<Cursor>, upto: Cursor, move body: Body<u64, u64>) -> str {
+    reader.take(News { since, upto, body }) catch {
+        Gap { .. } => return "gap",
+        Garbled.NotForward => return "not forward",
+        Garbled.RepeatedKey => return "repeated key",
+    }
+    "taken"
+}
+
+test "news from outside that no feed could send is refused and changes nothing" {
+    let reader: Follower<u64, u64> = Follower.new()
+    let first = Cursor { epoch: 1, version: 5 }
+    let next = Cursor { epoch: 1, version: 6 }
+    assert refusal(mut reader, .None, first, .Changes { set: [(1, 1)], gone: [] }) == "not forward"
+    assert refusal(mut reader, .None, first, .Reset { rows: [(1, 1), (1, 2)] }) == "repeated key"
+    assert reader.cursor() is .None && reader.rows().is_empty()
+    assert refusal(mut reader, .None, first, .Reset { rows: [(1, 1)] }) == "taken"
+    for upto in [first, Cursor { epoch: 1, version: 4 }, Cursor { epoch: 2, version: 9 }] {
+        assert refusal(mut reader, .Some(first), upto, .Changes { set: [(2, 2)], gone: [] }) == "not forward"
+    }
+    assert refusal(mut reader, .Some(first), next, .Changes { set: [(2, 2)], gone: [1, 2] }) == "repeated key"
+    assert refusal(mut reader, .Some(first), next, .Changes { set: [], gone: [1, 1] }) == "repeated key"
+    assert reader.cursor() == .Some(first) && reader.rows() == [(1, 1)]
+    assert refusal(mut reader, .Some(first), next, .Changes { set: [(2, 2)], gone: [1] }) == "taken"
+    assert reader.cursor() == .Some(next) && reader.rows() == [(2, 2)]
+}
+
+test "a feed may keep every change" {
+    let table: Table<u64, u64> = Table.new()
+    let feed: Feed<u64, u64> = Feed.new(1, 18_446_744_073_709_551_615)
+    table.set(1, 1)
+    feed.absorb(table.commit())?
+    assert feed.cursor().version == 1
 }
