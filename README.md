@@ -3,7 +3,7 @@
 Views over changing facts, for Blood. You declare what a view is made of. A change to one row then updates only the rows that depend on it, and each reader gets what changed since it last looked. The package is pure (`caps: []`).
 
 ```sh
-blood pkg add github:ericfode/blood-views@v0.1.0 --path pkg/views
+blood pkg add github:ericfode/blood-views@v0.2.0 --path pkg/views
 ```
 
 ## Entry points
