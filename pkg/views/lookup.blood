@@ -25,7 +25,11 @@ pub fn Lookup.apply<K: Eq + Hash + Clone, V: Eq + Clone, J: Eq + Hash + Clone, U
     fits(l.left, left)?
     fits(l.right, right)?
     let touched = affected(l, left, right)
-    let before = [(k.clone(), looked<K, V, J, U, W, R>(l, k)) for k in touched]
+    let before: Vec<(K, Option<W>)> = Vec.with_capacity(touched.len())
+    for k in move touched {
+        let was = looked<K, V, J, U, W, R>(l, k)
+        before.push((k, was))
+    }
     for c in left.changes {
         let old = wanted<K, V, J, U, W, R>(l.rule, c.key, c.before)
         let new = wanted<K, V, J, U, W, R>(l.rule, c.key, c.after)
