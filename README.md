@@ -80,3 +80,21 @@ test "the amount open for each customer" {
 ## Checks
 
 `bash gate.sh` runs them. Every pair of simultaneous changes from every small state, and long random histories, end where computing from the start does. A model of readers covers lost, late and reordered replies and one restart. Both also run broken variants that must be caught.
+
+## Status
+
+Early, like Blood itself. It is tested with Blood 0.0.19 and may need changes for later versions. The interface can change between tags, so pin one.
+
+Bug reports are welcome as issues. Include the Blood version and a small example. For a security problem, use "Report a vulnerability" on the Security tab instead.
+
+MIT license, see [LICENSE](LICENSE).
+
+Other libraries in this set:
+
+- [blood-mcp](https://github.com/ericfode/blood-mcp): Model Context Protocol servers and clients
+- [blood-oauth](https://github.com/ericfode/blood-oauth): OAuth 2.1 authorization server
+- [blood-passkey](https://github.com/ericfode/blood-passkey): passkey sign-in (WebAuthn)
+- [blood-pgkit](https://github.com/ericfode/blood-pgkit): PostgreSQL sessions, transactions with a known outcome, and typed rows
+- [blood-js](https://github.com/ericfode/blood-js): JavaScript and TypeScript with time and memory limits
+- [blood-workers](https://github.com/ericfode/blood-workers): work in separate processes
+- [blood-spacemolt](https://github.com/ericfode/blood-spacemolt): typed client and fake server for the game SpaceMolt
