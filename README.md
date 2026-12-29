@@ -1,5 +1,7 @@
 # blood-views
 
+[![BloodPkg](https://bloodpkg.org/badge/ericfode/blood-views.svg)](https://bloodpkg.org/pkg/ericfode/blood-views/)
+
 Views over changing facts, for Blood. You declare what a view is made of. A change to one row then updates only the rows that depend on it, and each reader gets what changed since it last looked. The package is pure (`caps: []`).
 
 ```sh
